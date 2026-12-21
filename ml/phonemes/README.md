@@ -1,7 +1,6 @@
 # ielts-phonemes
 
-Pronunciation assessment at the level of individual sounds, ported from
-[OpenPronounce](https://github.com/OpenPronounce/OpenPronounce) (AGPL-3.0-or-later). English only.
+Pronunciation assessment at the level of individual sounds (AGPL-3.0-or-later). English only.
 
 ```python
 import phonemes
@@ -28,8 +27,7 @@ result = phonemes.analyze(waveform)                     # free speech: no expect
   `reliable` is false (the recording does not match the sentence, words were not said, too little speech, a
   poor recording), the scores are still returned but should not be shown as they are.
 
-`phonemes.analyze()` documents every field of the result. Field names follow OpenPronounce's
-`docs/reference.md`.
+`phonemes.analyze()` documents every field of the result.
 
 ## How it works
 
@@ -47,10 +45,17 @@ result = phonemes.analyze(waveform)                     # free speech: no expect
    each part is transcribed, and the transcript stands in for the sentence. A scorer trained for that case
    (`weights/free_scorer_en.json`) also reads the recognizer's pooled hidden states.
 
+   A transcript made elsewhere can replace this step: `analyze(waveform, text, transcript={"text": ...,
+   "words": [{"word", "start", "end"}, ...]})`. Free speech then gets, in each part, the words whose middle falls
+   in it, and a read sentence's `transcribe` and `word_error_rate` come from `text`. The server passes Parakeet's
+   transcript (`ml/parakeet`) and calls `load_models(transcription=False)`, so `wav2vec2-large-960h` is never
+   loaded there. The free scorer was trained on `wav2vec2-large-960h` transcripts; on the recordings tried, its
+   scores moved by under a point with Parakeet's.
+
 The two Wav2Vec2 checkpoints (about 2.4 GB) are downloaded from the Hugging Face Hub on first use. The models in
 `weights/` are plain JSON: scikit-learn trees and networks exported to JSON, read in numpy.
 
-### What was left out of OpenPronounce
+### What was left out
 
 Languages other than English and their models, espeak, TTS, the acoustic DTW distance and phoneme traces,
 visemes, the CLI, the browser/JS port, the distilled student models, and the WavLM, ZIPA, telephone and group
@@ -74,7 +79,7 @@ key of each model file:
 speechocean762 is short read sentences by Mandarin speakers. Long spontaneous IELTS answers and other first
 languages have not been measured. `training/evaluate.py` checks the scores against your own ratings.
 
-This port gives the same scores as OpenPronounce on `tests/assets/developer1.flac`
+It gives the same scores as the reference implementation on `tests/assets/developer1.flac`
 (`PHONEMES_MODEL_TESTS=1 uv run pytest tests/test_parity.py`).
 
 ## Tests
@@ -118,11 +123,76 @@ python training/evaluate.py --speechocean test --sample 500
 python training/evaluate.py my_manifest.csv --group-by first_language
 ```
 
+### Fine-tuning the phone recognizer (optional)
+
+`training/train_recognizer.py` fine-tunes `facebook/wav2vec2-lv-60-espeak-cv-ft` on speechocean762 with CTC. The
+target is what the speaker actually said: the canonical phones with the annotated mispronunciations applied.
+The 8% of utterances with an unidentified sound (`<unk>`) have no target and are skipped. Only the top
+`--train-layers` transformer layers (default 8 of 24) are trained, so it fits a 6 GB GPU. Validation uses
+10% of the train speakers; the test split is read only at the end.
+
+```bash
+python training/train_recognizer.py --fit              # about 3 h on a 6 GB laptop GPU (RTX 4050)
+python training/train_recognizer.py --fit --limit 60 --epochs 2 --test-limit 30 --train-layers 2 --batch-size 2  # smoke test
+python training/train_recognizer.py --plots            # redraw the curves from the saved logs
+```
+
+It writes to `data/phonemes/recognizer/`:
+
+- `checkpoint/`: the epoch with the lowest validation PER
+- `history.json`: every logged value
+- `test_scores.npz`: per-phone error scores on the test split, original and fine-tuned
+- `curves/`: seven PNG charts
+
+| Curve | X | Y |
+|---|---|---|
+| `1_loss` | epoch | CTC loss, train vs validation |
+| `2_per` | epoch | phone error rate, train vs validation |
+| `3_f1` | epoch | F1 for mispronounced phones (human phone score < 2, GOP margin as the score), train vs validation |
+| `4_precision_recall` | recall | precision on test, original vs fine-tuned |
+| `5_learning_rate` | step | learning rate (linear warmup, then linear decay) |
+| `6_gradient_norm` | step | gradient norm before clipping |
+| `7_roc` | false positive rate | true positive rate on test, original vs fine-tuned |
+
+Epoch 0 is the original recognizer, before any update. "Train" in the per-epoch curves is a fixed subset of 300
+train utterances, scored the same way as validation (no dropout or masking).
+
+The PR and ROC curves end in a straight segment. About two thirds of the phones have a GOP margin of exactly 0,
+because the expected phone wins on every frame, and no threshold can split that tie.
+
+To use the checkpoint, set `PHONEMES_PHONE_MODEL=data/phonemes/recognizer/checkpoint`. The word model and both
+scorers were trained on the original recognizer's posteriors, so rerun steps 1-3 with that variable set before
+trusting the scores. Give that recognizer its own folders, so that its caches and weights never mix with the
+shipped ones:
+
+```bash
+export PHONEMES_PHONE_MODEL=data/phonemes/recognizer/checkpoint
+export PHONEMES_WEIGHTS_DIR=data/phonemes/recognizer/weights      # where --fit writes, and where the library looks first
+export PHONEMES_PROCESSED_DIR=data/phonemes/recognizer/processed  # posterior and feature caches
+```
+
+The library reads a model from `$PHONEMES_WEIGHTS_DIR` when it is there, else from the shipped `weights/` (the
+missing-word model is never retrained). The server takes both variables from the root `.env`.
+
+#### Nepali answer clips as extra training data
+
+`training/nepali_labels.py` turns the answer clips of `datasets/speaking/` into rows in the speechocean762
+schema: dictionary phones, plus the Nepali-typical sound changes (v/w/b, z→s, th→t, sh/s, final t/d dropped,
+tense/lax vowels) that the recognizer hears clearly, written as `mispronunciations`. They are machine labels:
+the human score fields stay null and the rows are left out of the F1/AUC/AP metrics.
+
+```bash
+python training/nepali_labels.py                    # ~25 min: data/phonemes/raw/nepali/{nepali.parquet,report.json}
+python training/train_recognizer.py --fit --gradient-checkpointing --extra-data ../../data/phonemes/raw/nepali
+```
+
+With `--extra-data` the recognizer goes to `data/phonemes/recognizer_extra/`; the checkpoint is still picked on
+the speechocean762 validation PER (human labels).
+
 Each script also has `--report`, which scores the shipped model on the test split. The missing-word model
-(`weights/word_missing_generic.json`) comes from OpenPronounce as it is. Its training script
-(`benchmarks/missing_extra.py` there) was not ported.
+(`weights/word_missing_generic.json`) is used as it is: it has no training script here.
 
 ## Licence
 
-AGPL-3.0-or-later, like OpenPronounce. See `LICENSE` and `NOTICE` at the repository root. CMUdict is under its
+AGPL-3.0-or-later. CMUdict is under its
 own BSD-style licence (`src/phonemes/data/cmudict.LICENSE`).

@@ -1,4 +1,4 @@
-# Ported from OpenPronounce (https://github.com/OpenPronounce/OpenPronounce).
+# Modified for this project, 2026.
 # Copyright (c) 2025-2026 Jean-François Lépine. AGPL-3.0-or-later: see LICENSE and NOTICE.
 """Phone-level recognition and comparison.
 
@@ -9,6 +9,7 @@ the learner said).
 """
 
 import logging
+import os
 import re
 from functools import lru_cache
 from typing import NamedTuple
@@ -23,7 +24,10 @@ from .languages import DEFAULT_LANGUAGE
 
 logger = logging.getLogger(__name__)
 
-PHONE_MODEL_NAME = "facebook/wav2vec2-lv-60-espeak-cv-ft"
+ORIGINAL_PHONE_MODEL_NAME = "facebook/wav2vec2-lv-60-espeak-cv-ft"
+# ``$PHONEMES_PHONE_MODEL`` swaps in another checkpoint with the same vocabulary, such as the one
+# training/train_recognizer.py fine-tunes (a local directory or a Hub name).
+PHONE_MODEL_NAME = os.environ.get("PHONEMES_PHONE_MODEL") or ORIGINAL_PHONE_MODEL_NAME
 SAMPLING_RATE = 16000
 
 # Every wrong phone of a word gets an error confidence (0-1, see :func:`compare_phones`).
